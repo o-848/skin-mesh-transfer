@@ -610,18 +610,23 @@ def bind_pose_differences(src_meshes):
     回転は度。ずれの大きい順"""
     bind_world = {}  # 一時NS内のインフルエンスのフルパス -> バインド時のワールド行列
     influences = []  # (一時NS内のインフルエンスのフルパス, 移植先の骨)
+    checked = set()
     for src_mesh in src_meshes:
         skin_cluster = _skin_cluster(src_mesh)
         skin_fn = _skin_fn(skin_cluster)
+        weighted = _weighted_influences(skin_fn, _deformed_shape(src_mesh))
         for influence in skin_fn.influenceObjects():
             path = influence.fullPathName()
-            if path in bind_world:
+            if path not in bind_world:
+                index = skin_fn.indexForInfluenceObject(influence)
+                bind_pre_matrix = om.MMatrix(
+                    cmds.getAttr("{}.bindPreMatrix[{}]".format(skin_cluster, index))
+                )
+                bind_world[path] = bind_pre_matrix.inverse()
+            # ウェイトの乗っていない骨は比べない（キャラ固有の揺れ骨など。移植の対象外）
+            if path in checked or path not in weighted:
                 continue
-            index = skin_fn.indexForInfluenceObject(influence)
-            bind_pre_matrix = om.MMatrix(
-                cmds.getAttr("{}.bindPreMatrix[{}]".format(skin_cluster, index))
-            )
-            bind_world[path] = bind_pre_matrix.inverse()
+            checked.add(path)
             try:
                 target_joint = _resolve_in_scene(path)
             except RuntimeError:
@@ -902,16 +907,33 @@ def _transfer_mesh(src_mesh, name_resolver, group_restorer, copy_bind_matrix):
     src_skin_fn = _skin_fn(src_skin_cluster)
     src_influences = [p.fullPathName() for p in src_skin_fn.influenceObjects()]
 
-    # 1. 先シーンの骨を名前で探す（足りなければ何も作らずに止める）
-    influence_map, missing = {}, []
+    # 1. 先シーンの骨を名前で探す
+    #    ウェイトの乗っている骨が足りなければ、何も作らずに止める。
+    #    ウェイトの乗っていない骨（キャラ固有の揺れ骨など）は、移植先に無ければはずす。
+    weighted = _weighted_influences(src_skin_fn, src_shape)
+    influence_map, missing, skipped = {}, [], []
     for influence in src_influences:
-        dst_influence = _resolve_in_scene(influence)
+        try:
+            dst_influence = _resolve_in_scene(influence)
+        except RuntimeError:
+            if influence in weighted:
+                raise  # 同名の骨が複数ある
+            dst_influence = None  # ウェイトの乗っていない骨は、同名が複数あってもはずす
         if dst_influence:
             influence_map[influence] = dst_influence
-        else:
+        elif influence in weighted:
             missing.append(_strip_temp_ns(influence))
+        else:
+            skipped.append(_strip_temp_ns(influence))
     if missing:
         raise RuntimeError("Missing joints: " + ", ".join(missing))
+    if skipped:
+        print(
+            "[{}] {}: skipped unweighted joints not in the scene: {}".format(
+                TOOL_NAME, _strip_temp_ns(src_mesh), ", ".join(skipped)
+            )
+        )
+    src_influences = [influence for influence in src_influences if influence in influence_map]
 
     # 2. 置き場所（グループを作り直す場合はここで作る）
     parent = group_restorer.parent_for_mesh(src_mesh)
@@ -1032,6 +1054,20 @@ def _dag_and_all_verts(shape):
     return dag, components
 
 
+def _weighted_influences(skin_fn, shape):
+    """ウェイトが1頂点でも乗っているインフルエンスのフルパスの集合。
+    skinCluster に入っていてもウェイトが乗っていない骨（キャラ固有の揺れ骨など）は含まない"""
+    dag, components = _dag_and_all_verts(shape)
+    weights, count = skin_fn.getWeights(dag, components)
+    influences = skin_fn.influenceObjects()
+    used = set()
+    values = list(weights)
+    for index, influence in enumerate(influences):
+        if max(values[index::count] or [0.0]) > 0.0:
+            used.add(influence.fullPathName())
+    return used
+
+
 def _copy_weights(src_fn, src_shape, dst_fn, dst_shape, influence_map):
     """頂点番号どおりにウェイトをコピーする（インフルエンスは influence_map で対応付け）"""
     src_dag, src_components = _dag_and_all_verts(src_shape)
@@ -1039,17 +1075,18 @@ def _copy_weights(src_fn, src_shape, dst_fn, dst_shape, influence_map):
     if om.MFnMesh(src_dag).numVertices != om.MFnMesh(dst_dag).numVertices:
         raise RuntimeError("Vertex count mismatch.")
 
-    weights, _ = src_fn.getWeights(src_dag, src_components)
+    # 移植先に無いためにはずした骨（ウェイトの乗っていない骨）は除いてコピーする
     dst_influence_index = {
         influence.fullPathName(): index for index, influence in enumerate(dst_fn.influenceObjects())
     }
-    influence_order = om.MIntArray(
-        [
-            dst_influence_index[influence_map[influence.fullPathName()]]
-            for influence in src_fn.influenceObjects()
-        ]
-    )
-    dst_fn.setWeights(dst_dag, dst_components, influence_order, weights, False)
+    src_indices, dst_indices = [], []
+    for index, influence in enumerate(src_fn.influenceObjects()):
+        dst_influence = influence_map.get(influence.fullPathName())
+        if dst_influence:
+            src_indices.append(index)
+            dst_indices.append(dst_influence_index[dst_influence])
+    weights = src_fn.getWeights(src_dag, src_components, om.MIntArray(src_indices))
+    dst_fn.setWeights(dst_dag, dst_components, om.MIntArray(dst_indices), weights, False)
 
     if cmds.getAttr(src_fn.name() + ".skinningMethod") == 2:  # デュアルクォータニオンのブレンド
         dst_fn.setBlendWeights(
@@ -1060,6 +1097,8 @@ def _copy_weights(src_fn, src_shape, dst_fn, dst_shape, influence_map):
 def _copy_bind_matrices(src_skin_cluster, src_fn, dst_skin_cluster, dst_fn, influence_map):
     """元の skinCluster のバインド時の行列を、新しい skinCluster にコピーする"""
     for influence in src_fn.influenceObjects():
+        if influence.fullPathName() not in influence_map:
+            continue  # 移植先に無いためにはずした骨（ウェイトの乗っていない骨）
         src_index = src_fn.indexForInfluenceObject(influence)
         selection = om.MSelectionList()
         selection.add(influence_map[influence.fullPathName()])
