@@ -85,7 +85,8 @@ The line under the options shows exactly where the file will be saved.
 | If a material exists: Use existing | If the scene already has a material with the same name, the imported mesh uses that existing material, and the imported material is discarded. This is the default. |
 | If a material exists: Use imported | The imported material replaces the existing one. Every mesh that used the existing material, including the old mesh, now uses the imported material, and the existing material is deleted. |
 | If a material exists: Keep both | The tool keeps both materials and adds the new suffix to the imported one (for example, `skin_mat` and `skin_mat_imp`). Use this to compare old and new. |
-| Place meshes under: Matching parent | The tool looks for a node with the same name as the mesh's original parent and places the mesh under it. If there is no such node, the mesh goes to the top level of the scene. This is the default. If you exported a group, this option applies to the group. |
+| If a material exists (plug-in shaders) | For a material that contains a studio or third-party plug-in shader, the tool ignores the setting above and uses the material with the same name in the target scene. If there is none, the faces get the default material (such as `lambert1`) and the material is listed in the result message. |
+| Place meshes under: Matching parent | The tool looks for a node with the same name as the mesh's original parent and places the mesh under it. If there is no such node, the mesh goes to the top level of the scene and is listed in the result message. This is the default. If you exported a group, this option applies to the group. |
 | Place meshes under: Selected node | The tool places the mesh under the node you have selected when you click **Import and Transfer**. Select exactly one node. |
 | Place meshes under: World | The tool places the mesh at the top level of the scene. |
 | If a name exists: Replace existing | The imported node takes over the name, and the tool adds the old suffix to the existing node (for example, `body_old` and `body`). The existing node is not deleted. This is the default. |
@@ -107,6 +108,8 @@ The line under the options shows exactly where the file will be saved.
 - With "Replace existing", the tool never renames joints, groups that contain joints, or locked or referenced nodes. In those cases it renames the imported node instead and lists it in the result.
 - The material option works separately from the name option, so you can, for example, take the new mesh but keep the existing materials.
 - With "Replace existing", or when the tool creates a group, the tool keeps the node order of the source scene. This keeps the node order in exported FBX files stable.
+- If a material uses a studio or third-party plug-in shader (or an unknown node from a missing plug-in), the tool exports only its name and the faces it is assigned to, not the shader itself. This prevents Maya from crashing during import. The export message lists these materials. Shaders from Arnold and from plug-ins that come with Maya are exported in full, like any other material.
+- Faces without any material get the default material of the target scene (such as `lambert1`).
 - "Use imported" deletes the existing material node, but not the textures connected to it. Use **File > Optimize Scene Size** to remove unused nodes.
 
 - The tool matches joints by name. If two joints have the same name, it shows an error.
@@ -127,7 +130,7 @@ The line under the options shows exactly where the file will be saved.
 
 ## Version history
 
-- **1.3.0** — "Keep the original bind pose" is now off by default. When it is off, the tool compares the target joints with the source bind pose before importing, lists any joints that differ, and asks whether to continue. One Undo now reverts the whole import.
+- **1.3.0** — "Keep the original bind pose" is now off by default. When it is off, the tool compares the target joints with the source bind pose before importing, lists any joints that differ, and asks whether to continue. One Undo now reverts the whole import. Materials that use plug-in shaders are now exported by name only and matched to the material with the same name in the target scene, to prevent a crash. Fixed a bug that left meshes without a material when they used `lambert1`. Meshes and groups placed at the top level because no matching parent was found are now listed in the result message.
 - **1.2.0** — When you export a group, the group is now imported too. A new option lets you replace an existing node with the same name: the imported node takes over the name, and the existing node is kept as `_old`. The material option now has three choices: use the existing material, use the imported material, or keep both. The node order of the source scene is kept. Fixed a bug that added `_imp` even when there was no name clash.
 - **1.1.0** — You can now select a group to export all the skinned meshes inside it. A new option lets you choose where the meshes go: under the matching parent, under the selected node, or at the top level of the scene. You can now import any exported file with "Import from: Another file". The UI text has been rewritten to be clearer. The unsaved-scene warning has been removed.
 - **1.0.0** — First release.

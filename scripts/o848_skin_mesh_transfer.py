@@ -152,10 +152,79 @@ def _shading_network(shading_group):
     return list(dict.fromkeys(network_nodes))
 
 
+def _plugin_node_types():
+    """社内や他社のプラグインが追加したノードの種類の集合。
+    Maya に付属するプラグイン（Maya のフォルダの中にあるものと Arnold）は含めない"""
+
+    def normalized(path):
+        """大文字小文字と区切り文字をそろえたパス"""
+        return (path or "").replace("\\", "/").rstrip("/").lower()
+
+    maya_folder = normalized(os.environ.get("MAYA_LOCATION")) or None
+    node_types = set()
+    for plugin in cmds.pluginInfo(q=True, listPlugins=True) or []:
+        path = normalized(cmds.pluginInfo(plugin, q=True, path=True))
+        if plugin == "mtoa" or (maya_folder and path.startswith(maya_folder + "/")):
+            continue
+        node_types.update(cmds.pluginInfo(plugin, q=True, dependNode=True) or [])
+    return node_types
+
+
+def _has_plugin_node(nodes, plugin_types):
+    """nodes の中に、プラグインのノードか、プラグインが無くて中身のわからない unknown ノードがあるか"""
+    for node in nodes:
+        node_type = cmds.nodeType(node)
+        if node_type.startswith("unknown") or node_type in plugin_types:
+            return True
+    return False
+
+
+def _members_on_mesh(shading_group, mesh, shape):
+    """shading_group に入っているもののうち、このメッシュの分（面、またはメッシュ全体）"""
+    targets = {cmds.ls(mesh, long=True)[0], cmds.ls(shape, long=True)[0]}
+    return [
+        member
+        for member in (cmds.sets(shading_group, q=True) or [])
+        if set(cmds.ls(member.split(".")[0], long=True)) & targets
+    ]
+
+
 # ============================================================
 # 1. 書き出し（元シーン）
 # ============================================================
-INFO_NODE = "o848_smt_info"  # 書き出しファイルに入れる情報ノード（選択したグループを記録）
+INFO_NODE = "o848_smt_info"  # 書き出しファイルに入れる情報ノード（選択したグループと、名前だけのマテリアルを記録）
+
+
+def _name_only_record(shading_group, mesh):
+    """ネットワークを書き出さないマテリアルの記録：名前と、mesh の中で付いている面"""
+    shape = _deformed_shape(mesh)
+    members = _members_on_mesh(shading_group, mesh, shape)
+    faces = [member.split(".", 1)[1] for member in members if "." in member]
+    materials = cmds.listConnections(
+        shading_group + ".surfaceShader", source=True, destination=False
+    )
+    return {
+        "material": materials[0] if materials else "",
+        "shadingGroup": shading_group,
+        # 空のリストはメッシュ全体
+        "faces": faces if len(faces) == len(members) else [],
+    }
+
+
+def _read_info(attr):
+    """読み込んだ情報ノードの attr に入っている JSON の一覧"""
+    values = []
+    for info_node in cmds.ls(TEMP_NS + ":" + INFO_NODE + "*", type="network") or []:
+        if cmds.attributeQuery(attr, node=info_node, exists=True):
+            text = cmds.getAttr("{}.{}".format(info_node, attr))
+            if text:
+                values.append(json.loads(text))
+    return values
+
+
+def _temp_path(path):
+    """書き出し元のフルパスを、一時ネームスペースに読み込んだあとのパスに直す"""
+    return "|" + "|".join(TEMP_NS + ":" + part for part in path.split("|")[1:])
 
 
 def _is_group(node):
@@ -182,7 +251,9 @@ def _collect_skinned_meshes(roots):
 
 def export_meshes(path, meshes=None):
     """選択したメッシュ（またはグループ）を、骨・スキン・マテリアルごと .ma に書き出す。
-    戻り値：書き出したメッシュの一覧"""
+    プラグインのシェーダーを含むマテリアルは、読み込みや削除の途中で Maya が落ちることが
+    あるため、ネットワークを書き出さずに、名前と付いている面だけを記録する。
+    戻り値：(書き出したメッシュの一覧, 名前だけを記録したマテリアル名の一覧)"""
     roots = meshes or cmds.ls(selection=True, long=True)
     if not roots:
         raise RuntimeError("Select skinned meshes or a group.")
@@ -196,6 +267,8 @@ def export_meshes(path, meshes=None):
         if _is_group(root) and any(mesh.startswith(root + "|") for mesh in meshes):
             group_roots.append(root)
 
+    plugin_types = _plugin_node_types()
+    name_only = {}  # メッシュのフルパス -> [_name_only_record の記録]
     nodes = set()
     for mesh in meshes:
         skin_cluster = _skin_cluster(mesh)
@@ -207,9 +280,15 @@ def export_meshes(path, meshes=None):
             nodes.update(cmds.ls(cmds.listHistory(shape, pruneDagObjects=True) or [], long=True))
         nodes.update(cmds.ls(cmds.skinCluster(skin_cluster, q=True, influence=True), long=True))
         nodes.update(cmds.listConnections(skin_cluster, type="dagPose") or [])
+        shading_groups = []
         for shape in shapes:
-            for shading_group in set(cmds.listConnections(shape, type="shadingEngine") or []):
-                nodes.update(_shading_network(shading_group))
+            shading_groups += cmds.listConnections(shape, type="shadingEngine") or []
+        for shading_group in dict.fromkeys(shading_groups):
+            network_nodes = _shading_network(shading_group)
+            if not _has_plugin_node(network_nodes, plugin_types):
+                nodes.update(network_nodes)
+            elif _members_on_mesh(shading_group, mesh, _deformed_shape(mesh)):
+                name_only.setdefault(mesh, []).append(_name_only_record(shading_group, mesh))
 
     # DAG の祖先も含める（骨とグループの階層を保つため）
     for node in list(nodes):
@@ -228,10 +307,11 @@ def export_meshes(path, meshes=None):
     previous_selection = cmds.ls(selection=True, long=True)
     info_node = None
     try:
-        if group_roots:
+        if group_roots or name_only:
             info_node = cmds.createNode("network", name=INFO_NODE, skipSelect=True)
-            cmds.addAttr(info_node, longName="groupRoots", dataType="string")
-            cmds.setAttr(info_node + ".groupRoots", json.dumps(group_roots), type="string")
+            for attr, value in (("groupRoots", group_roots), ("nameOnlyMaterials", name_only)):
+                cmds.addAttr(info_node, longName=attr, dataType="string")
+                cmds.setAttr("{}.{}".format(info_node, attr), json.dumps(value), type="string")
             nodes.append(info_node)
         cmds.select(nodes, replace=True, noExpand=True)
         cmds.file(
@@ -249,7 +329,12 @@ def export_meshes(path, meshes=None):
             cmds.select(previous_selection, replace=True)
         else:
             cmds.select(clear=True)
-    return meshes
+    name_only_materials = {
+        _basename(record["material"] or record["shadingGroup"])
+        for records in name_only.values()
+        for record in records
+    }
+    return meshes, sorted(name_only_materials)
 
 
 # ============================================================
@@ -293,6 +378,8 @@ class _NameResolver(object):
         self.old_meshes = set()  # _old にした既存メッシュの UUID
         self.old_by_name = {}  # 元の名前 -> _old にした既存 DAG ノードの UUID
         self.replaced_materials = []  # 読み込んだものに統一したマテリアル名
+        self.missing_materials = []  # 名前だけの記録で、移植先に無かったマテリアル名
+        self.placed_in_world = []  # 親が見つからずワールド直下に置いた (名前, 元の親の名前)
         self._rename_log = []  # メッシュ1つ分の改名の記録（失敗したら元に戻す）
 
     def begin_mesh(self):
@@ -440,15 +527,12 @@ class _GroupRestorer(object):
         self.group_roots = []
         self.restored = {}  # 一時NS内のグループのパス -> 移植先のグループの UUID
         self.created_uuids = set()  # 新しく作ったグループの UUID
-        info_nodes = cmds.ls(TEMP_NS + ":" + INFO_NODE + "*", type="network") or []
-        for info_node in info_nodes:
-            if cmds.attributeQuery("groupRoots", node=info_node, exists=True):
-                for group_path in json.loads(cmds.getAttr(info_node + ".groupRoots") or "[]"):
-                    temp_path = "|" + "|".join(
-                        TEMP_NS + ":" + part for part in group_path.split("|")[1:]
-                    )
-                    if cmds.objExists(temp_path):
-                        self.group_roots.append(cmds.ls(temp_path, long=True)[0])
+        self.without_parent = {}  # 親が見つからなかった一時NS内のノードのパス -> 元の親の名前
+        for group_paths in _read_info("groupRoots"):
+            for group_path in group_paths:
+                temp_path = _temp_path(group_path)
+                if cmds.objExists(temp_path):
+                    self.group_roots.append(cmds.ls(temp_path, long=True)[0])
 
     def top_group_of(self, mesh):
         """mesh を含む、いちばん上の選択グループ（無ければ None）"""
@@ -461,17 +545,38 @@ class _GroupRestorer(object):
         """mesh の置き場所（移植先のノードのフルパス、またはワールドなら None）"""
         group_root = self.top_group_of(mesh)
         if not group_root:
-            return _target_parent(mesh, self.parent_mode, self.parent_uuid)
+            return self._find_parent(mesh)
         mesh_parent = cmds.listRelatives(mesh, parent=True, fullPath=True)[0]
         # group_root からメッシュの親までのグループを、上から順に作る（または再利用）
         path_parts = mesh_parent[len(group_root) :].split("|")[1:]
         group_paths = [group_root] + [
             group_root + "|" + "|".join(path_parts[: depth + 1]) for depth in range(len(path_parts))
         ]
-        parent = _target_parent(group_root, self.parent_mode, self.parent_uuid)
+        parent = self._find_parent(group_root)
         for temp_group in group_paths:
             parent = self._get_or_create_group(temp_group, parent)
         return parent
+
+    def _find_parent(self, node):
+        """設定に従って node の親を決める。「Matching parent」で見つからなければ記録しておく"""
+        parent = _target_parent(node, self.parent_mode, self.parent_uuid)
+        if self.parent_mode == PARENT_BY_NAME and not parent:
+            source_parent = cmds.listRelatives(node, parent=True, fullPath=True)
+            if source_parent:  # 元からワールド直下にあったものは、見落としにならないので除く
+                self.without_parent[node] = _basename(source_parent[0])
+        return parent
+
+    def placed_in_world(self, placed):
+        """親が見つからずワールド直下に置いたメッシュと、新しく作ったグループ。
+        placed：(一時NS内のメッシュのパス, 移植したメッシュの UUID) の一覧
+        戻り値：[(移植先での名前, 元の親の名前)]"""
+        new_uuids = {path: uid for path, uid in self.restored.items() if uid in self.created_uuids}
+        new_uuids.update(dict(placed))
+        return [
+            (_basename(_from_uuid(new_uuids[path])), parent_name)
+            for path, parent_name in self.without_parent.items()
+            if path in new_uuids and cmds.ls(new_uuids[path])
+        ]
 
     def _get_or_create_group(self, temp_group, parent):
         """temp_group と同じ名前のグループを parent の下で探し、あれば使う。無ければ作る。
@@ -762,6 +867,10 @@ def _import_meshes(
                 raise ImportCancelled()
 
         group_restorer = _GroupRestorer(name_resolver, parent_mode, parent_uuid)
+        name_only = {}  # 一時NS内のメッシュのパス -> 名前だけを記録したマテリアル
+        for records_by_mesh in _read_info("nameOnlyMaterials"):
+            for mesh_path, records in records_by_mesh.items():
+                name_only[_temp_path(mesh_path)] = records
         placed = []  # (一時NS内のメッシュのパス, 移植したメッシュの UUID)
         for src_mesh in src_meshes:
             name_resolver.begin_mesh()
@@ -774,18 +883,25 @@ def _import_meshes(
                 name_resolver.undo_renames()
                 errors.append("{} : {}".format(_strip_temp_ns(src_mesh), error))
                 continue
-            try:
-                _apply_materials(new_mesh, name_resolver, mat_mode, shading_group_map)
-            except Exception as error:
-                print("[{}] ERROR (material): {}".format(TOOL_NAME, _strip_temp_ns(src_mesh)))
-                traceback.print_exc()
-                errors.append("{} (material) : {}".format(_strip_temp_ns(src_mesh), error))
+            # 1つ失敗しても残りは続ける（最後の既定のマテリアルは必ず付ける）
+            for assign, args in (
+                (_apply_materials, (name_resolver, mat_mode, shading_group_map)),
+                (_apply_name_only_materials, (name_only.get(src_mesh, []), name_resolver)),
+                (_assign_default_material, ()),
+            ):
+                try:
+                    assign(new_mesh, *args)
+                except Exception as error:
+                    print("[{}] ERROR (material): {}".format(TOOL_NAME, _strip_temp_ns(src_mesh)))
+                    traceback.print_exc()
+                    errors.append("{} (material) : {}".format(_strip_temp_ns(src_mesh), error))
             done.append(new_mesh)
             placed.append((src_mesh, _uuid(new_mesh)))
         try:
             _restore_order(placed, group_restorer, name_resolver)
         except Exception as error:
             cmds.warning("[{}] Could not restore node order: {}".format(TOOL_NAME, error))
+        name_resolver.placed_in_world = group_restorer.placed_in_world(placed)
         done = [_from_uuid(mesh_uid) for _, mesh_uid in placed if cmds.ls(mesh_uid)]
     finally:
         # 読み込んだ骨・元メッシュ・使わなかったマテリアル等をまとめて削除
@@ -1153,6 +1269,65 @@ def _apply_materials(new_mesh, name_resolver, mat_mode, shading_group_map):
         _rename_network(shading_group, name_resolver.new_suffix)
 
 
+def _find_shading_group(record):
+    """名前だけを記録したマテリアルと同じ名前の、移植先のシェーディンググループ（無ければ None）"""
+    for recorded_name in (record["material"], record["shadingGroup"]):
+        # 元のネームスペース付きの名前、ネームスペースなしの名前の順に探す
+        for name in dict.fromkeys((recorded_name, _basename(recorded_name))):
+            for node in cmds.ls(name) if name else []:
+                if cmds.nodeType(node) == "shadingEngine":
+                    return node
+                # プラグインが無い環境では unknown ノードになるので、種類ではなく接続で判断する
+                plugs = cmds.listConnections(
+                    node, source=False, destination=True, type="shadingEngine", plugs=True
+                )
+                if any(plug.endswith(".surfaceShader") for plug in plugs or []) or (
+                    cmds.ls(node, materials=True)
+                    and cmds.attributeQuery("outColor", node=node, exists=True)
+                ):
+                    return _shading_group_of(node)
+    return None
+
+
+def _apply_name_only_materials(new_mesh, records, name_resolver):
+    """名前だけを記録したマテリアルを、移植先の同じ名前のマテリアルに付ける。
+    無ければ名前を控えておく（面には、このあと既定のマテリアルが付く）"""
+    shape = _deformed_shape(new_mesh)
+    for record in records:
+        shading_group = _find_shading_group(record)
+        if shading_group:
+            members = [new_mesh + "." + faces for faces in record["faces"]] or [shape]
+            cmds.sets(members, edit=True, forceElement=shading_group)
+        else:
+            name = _basename(record["material"] or record["shadingGroup"])
+            if name not in name_resolver.missing_materials:
+                name_resolver.missing_materials.append(name)
+
+
+def _assign_default_material(new_mesh):
+    """どのマテリアルも付いていない面に、シーンの既定のマテリアル（lambert1 など）を付ける。
+    Maya の既定ノードは書き出しに含めないので、元が lambert1 の面はここで付く"""
+    shape = _deformed_shape(new_mesh)
+    selection = om.MSelectionList()
+    selection.add(shape)
+    dag = selection.getDagPath(0)
+    _, face_shaders = om.MFnMesh(dag).getConnectedShaders(dag.instanceNumber())
+    bare = [face for face, shader in enumerate(face_shaders) if shader < 0]
+    if not bare:
+        return
+    if len(bare) == len(face_shaders):
+        members = [shape]
+    else:
+        ranges = []  # 続いている面をまとめる（[開始, 終了]）
+        for face in bare:
+            if ranges and ranges[-1][1] == face - 1:
+                ranges[-1][1] = face
+            else:
+                ranges.append([face, face])
+        members = ["{}.f[{}:{}]".format(new_mesh, first, last) for first, last in ranges]
+    cmds.sets(members, edit=True, forceElement="initialShadingGroup")
+
+
 def _replace_material(old_mat, temp_shading_group, temp_mat, name_resolver):
     """既存のマテリアルを、読み込んだマテリアルで置き換える。
     既存のマテリアルを使っていたものはすべて新しいマテリアルに付け替え、既存は削除する。"""
@@ -1218,12 +1393,7 @@ def _shading_group_of(material):
 
 def _reassign_faces(new_mesh, shape, src_shading_group, dst_shading_group):
     """src_shading_group に入っている new_mesh の面を、dst_shading_group に割り当て直す"""
-    targets = {cmds.ls(new_mesh, long=True)[0], cmds.ls(shape, long=True)[0]}
-    members = [
-        member
-        for member in (cmds.sets(src_shading_group, q=True) or [])
-        if set(cmds.ls(member.split(".")[0], long=True)) & targets
-    ]
+    members = _members_on_mesh(src_shading_group, new_mesh, shape)
     if members:
         cmds.sets(members, edit=True, forceElement=dst_shading_group)
 
@@ -1482,13 +1652,16 @@ def _on_export(*_):
         ):
             return
     try:
-        meshes = export_meshes(path)
+        meshes, name_only_materials = export_meshes(path)
     except Exception as error:
         cmds.confirmDialog(title="Export", message=str(error), button=["OK"])
         return
-    cmds.confirmDialog(
-        title="Export", message="Exported {} mesh(es).\n{}".format(len(meshes), path), button=["OK"]
-    )
+    msg = "Exported {} mesh(es).\n{}".format(len(meshes), path)
+    if name_only_materials:
+        msg += "\n\nPlug-in materials (only the names were exported):\n" + "\n".join(
+            name_only_materials
+        )
+    cmds.confirmDialog(title="Export", message=msg, button=["OK"])
 
 
 def _format_channels(source, target, diff, extra_digits=0, mismatch_only=False):
@@ -1608,6 +1781,15 @@ def _on_import(*_):
     if name_resolver.not_renamed:
         msg += "\n\nCould not rename (locked, referenced or rig):\n" + "\n".join(
             name_resolver.not_renamed
+        )
+    if name_resolver.placed_in_world:
+        msg += "\n\nNo matching parent, placed under World:\n" + "\n".join(
+            "{} (parent: {})".format(name, parent_name)
+            for name, parent_name in name_resolver.placed_in_world
+        )
+    if name_resolver.missing_materials:
+        msg += "\n\nMaterials not in the scene, default material assigned:\n" + "\n".join(
+            name_resolver.missing_materials
         )
     if errors:
         msg += "\n\nFailed:\n" + "\n".join(errors)
